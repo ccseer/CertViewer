@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "id": "io.1218.seer.cert-viewer",
+  "name": "Certificate Viewer",
+  "description": "Inspect X.509 certificates, chains, SANs and PKCS#12 containers.",
+  "version": "1.0.0",
+  "appMinVersion": "4.5.10",
+  "backend": "dll",
+  "capabilities": ["preview"],
+  "extensions": ["cer", "crt", "pem", "pfx", "p12", "der", "p7b"],
+  "invocations": {
+    "preview": { "entry": "CertViewer.dll" }
+  },
+  "author": "corey",
+  "homepage": "https://github.com/ccseer/CertViewer",
+  "release_date": "2026-11-29"
+}

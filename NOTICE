@@ -1,0 +1,10 @@
+Seer CertViewer Plugin
+Copyright (C) 2026 Corey (https://1218.io)
+
+This software is the Certificate Viewer (CertViewer) plugin for Seer - a
+multi-module file viewer for Windows. For more information, visit https://1218.io
+
+This product includes cryptographic software services supplied by the Microsoft
+Windows CryptoAPI (crypt32) and CNG (ncrypt) system libraries, which are
+distributed under their own Microsoft license terms and are not bundled with
+this plugin.
