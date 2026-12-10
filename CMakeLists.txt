@@ -6,6 +6,34 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_AUTOMOC ON)
 set_property(GLOBAL PROPERTY USE_FOLDERS ON)
 
+set(CERTVIEWER_GIT_VERSION_HEADER "${CMAKE_CURRENT_BINARY_DIR}/gitversion.h")
+execute_process(
+    COMMAND "${CMAKE_COMMAND}"
+        "-DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}"
+        "-DOUTPUT_FILE=${CERTVIEWER_GIT_VERSION_HEADER}"
+        "-DVERSION=${PROJECT_VERSION}"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/src/cmake/GenerateGitVersion.cmake"
+)
+add_custom_target(certviewer_git_version ALL
+    COMMAND "${CMAKE_COMMAND}"
+        "-DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}"
+        "-DOUTPUT_FILE=${CERTVIEWER_GIT_VERSION_HEADER}"
+        "-DVERSION=${PROJECT_VERSION}"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/src/cmake/GenerateGitVersion.cmake"
+    BYPRODUCTS "${CERTVIEWER_GIT_VERSION_HEADER}"
+    VERBATIM
+)
+
+if(WIN32)
+    enable_language(RC)
+    set(CERTVIEWER_RC_VERSION "${PROJECT_VERSION_MAJOR},${PROJECT_VERSION_MINOR},${PROJECT_VERSION_PATCH},0")
+    configure_file(src/certviewer.rc.in ${CMAKE_CURRENT_BINARY_DIR}/certviewer.rc @ONLY)
+    set_source_files_properties(${CMAKE_CURRENT_BINARY_DIR}/certviewer.rc PROPERTIES
+        OBJECT_DEPENDS "${CERTVIEWER_GIT_VERSION_HEADER}"
+    )
+    set(CERTVIEWER_RC_SOURCES ${CMAKE_CURRENT_BINARY_DIR}/certviewer.rc)
+endif()
+
 if(MSVC)
     add_compile_options("$<$<CONFIG:RelWithDebInfo>:/Zi>")
     add_compile_options("$<$<CONFIG:Release>:/Zi>")
@@ -77,13 +105,16 @@ set(CERTVIEWER_SOURCES
     src/ui/emptystate.cpp
     src/ui/emptystate.h
     "${SEER_SDK_INCLUDE}/seer/viewerbase.h"
+    ${CERTVIEWER_RC_SOURCES}
 )
 
 add_library(CertViewer MODULE ${CERTVIEWER_SOURCES})
+add_dependencies(CertViewer certviewer_git_version)
 
 target_include_directories(CertViewer PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
     "${SEER_SDK_INCLUDE}"
+    "${CMAKE_CURRENT_BINARY_DIR}"
 )
 
 target_link_libraries(CertViewer PRIVATE
