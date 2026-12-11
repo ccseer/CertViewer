@@ -110,7 +110,11 @@ int FlowLayout::doLayout(const QRect &rect, bool test_only) const
             row_height = 0;
         }
         if (!test_only) {
-            item->setGeometry(QRect(QPoint(x, y), hint));
+            // Wrapping is decided from the item's hint, so an item wider than
+            // the line has to be clamped: painting it at full hint width runs
+            // past the chip host and over the card's rounded background.
+            const int width = qMax(0, qMin(hint.width(), line_end - x));
+            item->setGeometry(QRect(QPoint(x, y), QSize(width, hint.height())));
         }
         x          = next_x + gap;
         row_height = qMax(row_height, qMax(hint.height(), min_size.height()));

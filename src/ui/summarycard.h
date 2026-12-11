@@ -27,7 +27,11 @@ public:
     void setBundle(const CertBundle *bundle, int leaf_id);
     void clear();
 
+    // Clipboard text for the summary leaf, or for any node the user has
+    // selected: the summary stays bound to the leaf, so Ctrl+C must be told
+    // which certificate it is describing.
     QString copyText() const;
+    QString copyText(int node_id) const;
 
 protected:
     void resizeEvent(QResizeEvent *event) override;

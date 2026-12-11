@@ -37,9 +37,12 @@ using TaskStatePtr = std::shared_ptr<TaskState>;
 // so a detached (timed-out) worker can never execute unmapped code.
 bool startTask(const TaskStatePtr &state, std::function<void()> work);
 
-// Marks the task cancelled, clears the receiver and waits up to timeout_ms for
-// the thread. Always closes the thread handle.
-void cancelTask(const TaskStatePtr &state, int timeout_ms = 5000);
+// Marks the task cancelled, clears the receiver and closes the thread handle.
+// The default timeout is zero: a detached worker keeps its own module reference,
+// so waiting is never required for correctness, and a pending KDF (up to
+// kMaxKdfIterations) would freeze whichever thread waits. Pass a timeout only
+// from a thread that is allowed to block.
+void cancelTask(const TaskStatePtr &state, int timeout_ms = 0);
 
 // Posts `fn` to the receiver if it is still alive and the task is not
 // cancelled. `fn` must capture only plain values / shared_ptr results.

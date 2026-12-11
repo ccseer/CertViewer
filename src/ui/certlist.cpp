@@ -121,24 +121,60 @@ CertList::CertList(QWidget *parent) : QWidget(parent)
             });
     // The press flag is taken from the event stream, not from
     // QApplication::mouseButtons(), which synthetic events never update.
-    m_tree->viewport()->installEventFilter(this);
+    //
+    // Only the application filter is installed: an application filter already
+    // sees every event sent to the viewport, and a viewport filter as well would
+    // run this function twice per viewport event for no additional reach — the
+    // whole reason for the wider filter is releases the viewport never receives.
+    if (qApp) {
+        qApp->installEventFilter(this);
+    }
     m_tree->setContextMenuPolicy(Qt::CustomContextMenu);
     connect(m_tree, &QWidget::customContextMenuRequested, this,
             &CertList::showContextMenu);
 }
 
+CertList::~CertList()
+{
+    // The application outlives this widget only in a teardown race; removing the
+    // filter while qApp is still alive keeps it from calling into freed memory.
+    if (qApp) {
+        qApp->removeEventFilter(this);
+    }
+}
+
+void CertList::resetMouseDown()
+{
+    m_mouse_down = false;
+}
+
 bool CertList::eventFilter(QObject *watched, QEvent *event)
 {
-    if (watched == m_tree->viewport()) {
-        if (event->type() == QEvent::MouseButtonPress) {
+    switch (event->type()) {
+    case QEvent::MouseButtonPress:
+        if (watched == m_tree->viewport()) {
             m_mouse_down = true;
         }
-        else if (event->type() == QEvent::MouseButtonRelease) {
-            // Cleared before the view emits itemClicked, which is that click's
-            // own activation: only the selection change during the press has to
-            // be suppressed.
-            m_mouse_down = false;
+        break;
+    case QEvent::MouseButtonRelease:
+        // Cleared before the view emits itemClicked, which is that click's
+        // own activation: only the selection change during the press has to
+        // be suppressed. Application-wide, because the release may be delivered
+        // to any widget.
+        resetMouseDown();
+        break;
+    case QEvent::Leave:
+    case QEvent::FocusOut:
+    case QEvent::WindowDeactivate:
+    case QEvent::Hide:
+        // No release will ever arrive for the press in progress.
+        if (watched == m_tree->viewport() || watched == m_tree
+            || watched == this) {
+            resetMouseDown();
         }
+        break;
+    default:
+        break;
     }
     return QWidget::eventFilter(watched, event);
 }

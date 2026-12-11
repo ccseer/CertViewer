@@ -516,10 +516,15 @@ void SummaryCard::rebuildChips()
 
 QString SummaryCard::copyText() const
 {
-    if (!m_bundle || m_leaf_id < 0 || m_leaf_id >= m_bundle->nodes.size()) {
+    return copyText(m_leaf_id);
+}
+
+QString SummaryCard::copyText(int node_id) const
+{
+    if (!m_bundle || node_id < 0 || node_id >= m_bundle->nodes.size()) {
         return {};
     }
-    const CertNode &leaf = m_bundle->nodes.at(m_leaf_id);
+    const CertNode &leaf = m_bundle->nodes.at(node_id);
     const CertInfo &info = leaf.info;
     QStringList lines;
     lines << "Subject: " + info.subject;
@@ -532,7 +537,7 @@ QString SummaryCard::copyText() const
     }
     lines << "Trust: " + trustText(leaf.trust);
     lines << "Revocation: unchecked";
-    const QString key = keyText(leafKeyVerdict(*m_bundle, m_leaf_id));
+    const QString key = keyText(leafKeyVerdict(*m_bundle, node_id));
     if (!key.isEmpty()) {
         lines << "Private key: " + key;
     }

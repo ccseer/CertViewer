@@ -104,6 +104,16 @@ subjectAltName = DNS:example.com,DNS:www.example.com,IP:192.0.2.10
         -subj "/CN=ec.example.com/O=Seer" -out "ec-leaf.pem"
     Get-Content "ec-leaf.pem", "ec-leaf.key" |
         Set-Content -Encoding ascii "ec-with-key.pem"
+    # Same shape as ec-with-key.pem, but the key is exported with a compressed
+    # public point (0x02 lead) while the certificate keeps the uncompressed one:
+    # byte equality between the two encodings reports a false mismatch.
+    & $OpenSSL req -x509 -newkey EC -pkeyopt ec_paramgen_curve:P-256 -nodes `
+        -keyout "ec-compressed.key" -sha256 -days 825 `
+        -subj "/CN=ec-compressed.example.com/O=Seer" -out "ec-compressed.pem"
+    & $OpenSSL ec -in "ec-compressed.key" -conv_form compressed `
+        -out "ec-compressed-sec1.key"
+    Get-Content "ec-compressed.pem", "ec-compressed-sec1.key" |
+        Set-Content -Encoding ascii "ec-compressed-key.pem"
     & $OpenSSL ec -in "ec-leaf.key" -no_public -out "ec-no-pubkey.key"
     Get-Content "ec-leaf.pem", "ec-no-pubkey.key" |
         Set-Content -Encoding ascii "ec-no-pubkey.pem"
@@ -132,6 +142,11 @@ subjectAltName = DNS:example.com,DNS:www.example.com,IP:192.0.2.10
     Copy-Item "empty-pass-empty.pfx" "empty-pass-null.pfx"
     & $OpenSSL pkcs12 -export -inkey "chain3-leaf.key" -in "leaf.pem" `
         -out "openssl-rsa.pfx" -passout pass:pass123
+    # MAC digest Crypt32 cannot compute: PFXVerifyPassword rejects it with the
+    # same ERROR_INVALID_PASSWORD a wrong password produces, so only the scan can
+    # tell "unsupported container" from "wrong password".
+    & $OpenSSL pkcs12 -export -inkey "chain3-leaf.key" -in "leaf.pem" `
+        -out "mac-sha3.pfx" -passout pass:pass123 -macalg sha3-256
 
     New-Keys "ec-pfx" "ec"
     & $OpenSSL req -x509 -new -key "ec-pfx.key" -sha256 -days 825 `

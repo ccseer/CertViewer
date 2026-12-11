@@ -198,6 +198,78 @@ bool validEcPoint(const QByteArray &point)
            || lead == 0x07;
 }
 
+// A point split into the coordinates its encoding actually carries. Compressed
+// points (0x02/0x03) hold X only; uncompressed and hybrid points hold X and Y.
+struct EcPoint {
+    quint8 lead = 0;
+    QByteArray x;
+    QByteArray y;
+    bool has_y  = false;
+};
+
+bool splitEcPoint(const QByteArray &point, EcPoint *out)
+{
+    if (!out || !validEcPoint(point)) {
+        return false;
+    }
+    out->lead = static_cast<quint8>(point.at(0));
+    // Every legal form is lead-byte || fixed-width coordinates; a length that
+    // cannot be split that way describes a point we must not compare.
+    const int payload = point.size() - 1;
+    const bool full   = out->lead == 0x04 || out->lead == 0x06
+                      || out->lead == 0x07;
+    if (full && payload % 2 == 0) {
+        const int half = payload / 2;
+        out->x        = point.mid(1, half);
+        out->y        = point.mid(1 + half, half);
+        out->has_y    = true;
+    }
+    else if (!full && payload > 0) {
+        out->x = point.mid(1);
+    }
+    else {
+        return false;
+    }
+    return !out->x.isEmpty();
+}
+
+enum class PointVerdict { Match, Mismatch, Undecidable };
+
+// Compares a private key's embedded public point against the certificate's SPKI
+// point. Byte equality alone is wrong here: the same key exported with a
+// compressed point carries X but no Y, so an uncompressed certificate point
+// would report a false Mismatch. X plus the Y parity that the compressed lead
+// byte encodes identifies the point exactly, so no decompression is needed.
+PointVerdict compareEcPoints(const QByteArray &key_point,
+                            const QByteArray &cert_point)
+{
+    EcPoint a;
+    EcPoint b;
+    if (!splitEcPoint(key_point, &a) || !splitEcPoint(cert_point, &b)) {
+        return PointVerdict::Undecidable;
+    }
+    // Same curve means same field size, so the X coordinates are comparable as
+    // raw byte strings (no leading-zero padding is involved).
+    if (a.x.size() != b.x.size() || a.x != b.x) {
+        return PointVerdict::Mismatch;
+    }
+    if (a.has_y && b.has_y) {
+        return a.y == b.y ? PointVerdict::Match : PointVerdict::Mismatch;
+    }
+    if (!a.has_y && !b.has_y) {
+        // Both omit Y, so only the sign prefix can tell the two points apart.
+        return a.lead == b.lead ? PointVerdict::Match : PointVerdict::Mismatch;
+    }
+    // Exactly one side omits Y; the full side carries it, and its parity is
+    // what the compressed prefix (0x02 even / 0x03 odd) states.
+    const EcPoint &compressed = a.has_y ? b : a;
+    const EcPoint &full       = a.has_y ? a : b;
+    const quint8 last_y       = static_cast<quint8>(full.y.at(full.y.size() - 1));
+    const bool y_odd          = (last_y & 1) != 0;
+    const bool lead_odd       = compressed.lead == 0x03 || compressed.lead == 0x07;
+    return y_odd == lead_odd ? PointVerdict::Match : PointVerdict::Mismatch;
+}
+
 // ECPrivateKey ::= SEQUENCE { version INTEGER, privateKey OCTET STRING,
 //                             parameters [0] EXPLICIT, publicKey [1] EXPLICIT }
 bool readEcPrivate(const QByteArray &der, QByteArray *public_point,
@@ -419,6 +491,7 @@ void matchPrivateKey(PrivateKeyInfo *key, CertBundle *bundle)
     ParsedKey parsed;
     parsePrivateBody(key->derBody, &parsed);
     bool unknown_cert_curve = false;
+    bool unknown_point_form = false;
     if (!parsed.decidable || bundle->nodes.isEmpty()) {
         // Undecidable: missing publicKey field, unknown algorithm, or no
         // certificates to compare against. Never downgrade into Mismatch.
@@ -459,8 +532,20 @@ void matchPrivateKey(PrivateKeyInfo *key, CertBundle *bundle)
             const bool curve_ok = !parsed.ec_curve.isEmpty()
                                   && !cert_curve.isEmpty()
                                   && parsed.ec_curve == cert_curve;
-            match = curve_ok && !parsed.ec_point.isEmpty()
-                    && parsed.ec_point == cert_key.key_bits;
+            if (curve_ok && !parsed.ec_point.isEmpty()) {
+                switch (compareEcPoints(parsed.ec_point, cert_key.key_bits)) {
+                case PointVerdict::Match:
+                    match = true;
+                    break;
+                case PointVerdict::Mismatch:
+                    break;
+                case PointVerdict::Undecidable:
+                    // A point encoding neither side can be split into
+                    // coordinates proves nothing about the key.
+                    unknown_point_form = true;
+                    break;
+                }
+            }
         }
         if (match) {
             key->match                = KeyMatch::Verified;
@@ -470,10 +555,11 @@ void matchPrivateKey(PrivateKeyInfo *key, CertBundle *bundle)
         }
     }
 
-    // A certificate using explicit ECParameters has no OID to compare; that is
-    // an undecidable comparison, not evidence that the key is a mismatch.
-    key->match = unknown_cert_curve ? KeyMatch::Unverified
-                                    : KeyMatch::Mismatch;
+    // A certificate using explicit ECParameters has no OID to compare, and a
+    // point encoding that cannot be split into coordinates cannot be compared
+    // either; both are undecidable, not evidence of a mismatch.
+    key->match = (unknown_cert_curve || unknown_point_form) ? KeyMatch::Unverified
+                                                           : KeyMatch::Mismatch;
 }
 
 }  // namespace cert

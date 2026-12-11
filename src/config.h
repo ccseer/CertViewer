@@ -14,9 +14,10 @@ inline constexpr auto kFormatColon          = "colon";
 
 }  // namespace config
 
-// Single-source configuration. The ini lives next to the DLL when that
-// directory is writable; otherwise AppData becomes the one and only source (no
-// "read both" fallback, which would make new values unreadable forever).
+// Single-source configuration. Writable settings always live in
+// AppDataLocation/CertViewer (the plugin never writes next to its DLL); a
+// certviewer.ini found in the DLL directory is only read once to seed that file,
+// so there is no "read both" fallback that would make new values unreadable.
 class Config {
 public:
     static Config &ins();

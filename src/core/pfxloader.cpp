@@ -1,5 +1,6 @@
 #include "pfxloader.h"
 
+#include <QHash>
 #include <QVarLengthArray>
 #include <cstring>
 #include <qt_windows.h>
@@ -20,16 +21,37 @@ using der::read;
 using der::readUInt;
 using der::valueOffset;
 
+// What the pre-import walk accumulates while it descends the container: the KDF
+// cost the anti-DoS guard sums, plus the first algorithm this build cannot name.
+// An unrecognised algorithm is not a malformed file, but it is also not a file
+// whose password can be judged, so the two have to stay separate.
+struct KdfTally {
+    quint64 iterations = 0;
+    bool unsupported = false;
+    QString unsupported_oid;
+};
+
 // Clamp above the anti-DoS threshold rather than wrapping at UINT64_MAX: two
 // large DER counts must never sum back below the limit.
-void addToKdfTotal(quint64 *total, quint64 n)
+void addToKdfTotal(KdfTally *tally, quint64 n)
 {
     constexpr quint64 cap = kMaxKdfIterations + 1;
-    if (*total >= cap || n >= cap - *total) {
-        *total = cap;
+    if (tally->iterations >= cap || n >= cap - tally->iterations) {
+        tally->iterations = cap;
         return;
     }
-    *total += n;
+    tally->iterations += n;
+}
+
+// Records (once) an algorithm identifier outside the set this build can reason
+// about. Named for what it means to the caller: the container is not judged.
+void markUnsupported(KdfTally *tally, const QString &oid)
+{
+    if (tally->unsupported) {
+        return;
+    }
+    tally->unsupported     = true;
+    tally->unsupported_oid = oid;
 }
 
 // Every nested read must stay inside its parent TLV. A zero-length or forged
@@ -274,32 +296,88 @@ bool isSupportedPbeOid(const QString &alg)
            || alg == QLatin1String("1.2.840.113549.1.5.11");  // SHA-1 RC2
 }
 
-bool addKdfIterations(const QByteArray &bytes, const Tlv &algorithm_id,
-                      quint64 *total, int depth)
+// Digest algorithms Crypt32 accepts as a PKCS#12 MAC.
+bool isSupportedMacDigest(const QString &alg)
 {
-    if (depth > 4 || algorithm_id.tag != 0x30) {
-        return false;
-    }
-    int p = valueOffset(algorithm_id, bytes);
-    const int end = p + algorithm_id.length;
+    return alg == QLatin1String("1.3.14.3.2.26")            // SHA-1
+           || alg == QLatin1String("2.16.840.1.101.3.4.2.1")   // SHA-256
+           || alg == QLatin1String("2.16.840.1.101.3.4.2.2")   // SHA-384
+           || alg == QLatin1String("2.16.840.1.101.3.4.2.3")   // SHA-512
+           || alg == QLatin1String("2.16.840.1.101.3.4.2.4")   // SHA-224
+           || alg == QLatin1String("1.2.840.113549.2.5");  // MD5 (legacy files)
+}
 
-    Tlv oid;
-    int next = 0;
-    if (!der::next(bytes, p, &oid, &next) || next > end || oid.tag != 0x06) {
+// Content-encryption schemes Crypt32 opens inside a PBES2 container.
+bool isSupportedEncryptionOid(const QString &alg)
+{
+    return alg == QLatin1String("2.16.840.1.101.3.4.1.2")   // AES-128-CBC
+           || alg == QLatin1String("2.16.840.1.101.3.4.1.22")  // AES-192-CBC
+           || alg == QLatin1String("2.16.840.1.101.3.4.1.42")  // AES-256-CBC
+           || alg == QLatin1String("1.2.840.113549.3.7")    // 3DES-CBC
+           || alg == QLatin1String("1.2.840.113549.3.2")    // RC2-CBC
+           || alg == QLatin1String("1.2.840.113549.3.4")    // RC4 (legacy files)
+           || alg == QLatin1String("1.3.14.3.2.7");  // DES-CBC
+}
+
+// PBKDF2 PRFs Crypt32 exposes through a PKCS#12 container.
+bool isSupportedPrfOid(const QString &alg)
+{
+    return alg == QLatin1String("1.2.840.113549.2.7")    // hmacWithSHA1
+           || alg == QLatin1String("1.2.840.113549.2.8")    // hmacWithSHA224
+           || alg == QLatin1String("1.2.840.113549.2.9")    // hmacWithSHA256
+           || alg == QLatin1String("1.2.840.113549.2.10")   // hmacWithSHA384
+           || alg == QLatin1String("1.2.840.113549.2.11");  // hmacWithSHA512
+}
+
+// AlgorithmIdentifier ::= SEQUENCE { algorithm OID, parameters ANY OPTIONAL }.
+// The OID is read through nextIn(), so it is bounded by *this* sequence: a
+// forged length cannot borrow bytes from the field that follows it.
+bool readAlgorithmOid(const QByteArray &bytes, const Tlv &algorithm_id,
+                      QString *oid, int *after_oid = nullptr)
+{
+    if (algorithm_id.tag != 0x30) {
         return false;
     }
-    const QString alg = der::oidToString(oid.value, oid.length);
+    int p     = valueOffset(algorithm_id, bytes);
+    Tlv value;
+    if (!nextIn(bytes, &p, endOffset(algorithm_id, bytes), &value)
+        || value.tag != 0x06) {
+        return false;
+    }
+    if (oid) {
+        *oid = der::oidToString(value.value, value.length);
+    }
+    if (after_oid) {
+        *after_oid = p;
+    }
+    return true;
+}
+
+bool addKdfIterations(const QByteArray &bytes, const Tlv &algorithm_id,
+                      KdfTally *tally, int depth)
+{
+    if (depth > 4) {
+        return false;
+    }
+    QString alg;
+    int next = 0;
+    if (!readAlgorithmOid(bytes, algorithm_id, &alg, &next)) {
+        return false;
+    }
     const bool pbes2  = alg == QLatin1String("1.2.840.113549.1.5.13");
     const bool pbkdf2 = alg == QLatin1String("1.2.840.113549.1.5.12");
     if (!pbes2 && !pbkdf2 && !isSupportedPbeOid(alg)) {
-        return true;  // genuinely unknown algorithm: no KDF score to apply
+        // No KDF score to apply, but also no basis for a password verdict: the
+        // container cannot be opened by this build's Crypt32.
+        markUnsupported(tally, alg);
+        return true;
     }
 
     // A recognised KDF/PBE has mandatory parameters; their absence means the
     // container is malformed, not that the iteration count is zero.
+    const int end = endOffset(algorithm_id, bytes);
     Tlv params;
-    if (!der::next(bytes, next, &params, nullptr) || params.tag != 0x30
-        || endOffset(params, bytes) > end) {
+    if (!nextIn(bytes, &next, end, &params) || params.tag != 0x30) {
         return false;
     }
 
@@ -308,28 +386,47 @@ bool addKdfIterations(const QByteArray &bytes, const Tlv &algorithm_id,
         //                             encryptionScheme AlgorithmIdentifier }.
         const int p_base = valueOffset(params, bytes);
         const int p_end  = p_base + params.length;
+        int cursor       = p_base;
         Tlv kdf;
         Tlv encryption;
-        int after_kdf = 0;
-        if (!der::next(bytes, p_base, &kdf, &after_kdf) || kdf.tag != 0x30
-            || endOffset(kdf, bytes) > p_end
-            || !der::next(bytes, after_kdf, &encryption, nullptr)
-            || encryption.tag != 0x30
-            || endOffset(encryption, bytes) > p_end) {
+        if (!nextIn(bytes, &cursor, p_end, &kdf) || kdf.tag != 0x30
+            || !nextIn(bytes, &cursor, p_end, &encryption)
+            || encryption.tag != 0x30) {
             return false;
         }
-        return addKdfIterations(bytes, kdf, total, depth + 1);
+        // Both AlgorithmIdentifiers must be the only members of the sequence.
+        if (cursor != p_end) {
+            return false;
+        }
+        // The scheme the derived key is used with is outside the KDF tally, but
+        // an unrecognised one still makes the container unopenable.
+        QString scheme_oid;
+        if (readAlgorithmOid(bytes, encryption, &scheme_oid)
+            && !isSupportedEncryptionOid(scheme_oid)) {
+            markUnsupported(tally, scheme_oid);
+        }
+        return addKdfIterations(bytes, kdf, tally, depth + 1);
     }
     if (pbkdf2) {
         // PBKDF2-params: salt (OCTET STRING or AlgorithmIdentifier),
-        // iterationCount INTEGER, optional keyLength/prf.
+        // iterationCount INTEGER, keyLength INTEGER OPTIONAL,
+        // prf AlgorithmIdentifier OPTIONAL. keyLength is optional *and routinely
+        // omitted* (OpenSSL, and anything using a fixed-length cipher such as
+        // AES-CBC), which puts prf at position 2 — so both positions have to be
+        // inspected, and the whole list is walked so the prf is never skipped.
         int q = valueOffset(params, bytes);
         const int p_end = q + params.length;
-        int field = 0;
+        int field       = 0;
+        bool counted    = false;
+        bool prf_seen   = false;
         while (q < p_end) {
             Tlv member;
-            if (!der::next(bytes, q, &member, nullptr)
-                || endOffset(member, bytes) > p_end) {
+            if (!nextIn(bytes, &q, p_end, &member)) {
+                return false;
+            }
+            // Nothing may follow the prf: a member after it is a keyLength (or
+            // something else) in a position RFC 8018 does not define.
+            if (prf_seen) {
                 return false;
             }
             if (field == 1 && member.tag == 0x02) {
@@ -337,13 +434,22 @@ bool addKdfIterations(const QByteArray &bytes, const Tlv &algorithm_id,
                 if (!der::readUInt(member, &n)) {
                     return false;
                 }
-                addToKdfTotal(total, n);
-                return true;
+                addToKdfTotal(tally, n);
+                counted = true;
+            }
+            else if ((field == 2 || field == 3) && member.tag == 0x30) {
+                // The prf AlgorithmIdentifier; a PRF this build cannot name is
+                // as unopenable as an unknown cipher.
+                QString prf_oid;
+                if (readAlgorithmOid(bytes, member, &prf_oid)
+                    && !isSupportedPrfOid(prf_oid)) {
+                    markUnsupported(tally, prf_oid);
+                }
+                prf_seen = true;
             }
             ++field;
-            q = endOffset(member, bytes);
         }
-        return false;
+        return counted;
     }
 
     // PBEParameter: salt OCTET STRING, iterationCount INTEGER.
@@ -360,7 +466,7 @@ bool addKdfIterations(const QByteArray &bytes, const Tlv &algorithm_id,
     if (!der::readUInt(count, &n)) {
         return false;
     }
-    addToKdfTotal(total, n);
+    addToKdfTotal(tally, n);
     return true;
 }
 
@@ -368,7 +474,7 @@ bool addKdfIterations(const QByteArray &bytes, const Tlv &algorithm_id,
 //                              encryptedContentInfo EncryptedContentInfo,
 //                              unprotectedAttrs [1] OPTIONAL }
 bool scanEncryptedData(const QByteArray &bytes, const Tlv &explicit_content,
-                       quint64 *total)
+                       KdfTally *tally)
 {
     Tlv seq;
     if (!unwrapExplicit(bytes, explicit_content, &seq)) {
@@ -407,7 +513,7 @@ bool scanEncryptedData(const QByteArray &bytes, const Tlv &explicit_content,
             return false;
         }
     }
-    return addKdfIterations(bytes, algorithm, total, 0);
+    return addKdfIterations(bytes, algorithm, tally, 0);
 }
 
 // SafeContents ::= SEQUENCE OF SafeBag
@@ -415,7 +521,7 @@ bool scanEncryptedData(const QByteArray &bytes, const Tlv &explicit_content,
 // pkcs8ShroudedKeyBag (1.2.840.113549.1.12.10.1.2) exposes
 // EncryptedPrivateKeyInfo ::= SEQUENCE { encryptionAlgorithm, encryptedData }
 bool scanSafeContents(const QByteArray &bytes, const Tlv &explicit_content,
-                      quint64 *total)
+                      KdfTally *tally)
 {
     Tlv seq;
     if (!unwrapExplicit(bytes, explicit_content, &seq)) {
@@ -451,7 +557,7 @@ bool scanSafeContents(const QByteArray &bytes, const Tlv &explicit_content,
                 || algorithm.tag != 0x30) {
                 return false;
             }
-            if (!addKdfIterations(bytes, algorithm, total, 0)) {
+            if (!addKdfIterations(bytes, algorithm, tally, 0)) {
                 return false;
             }
         }
@@ -464,7 +570,8 @@ bool scanSafeContents(const QByteArray &bytes, const Tlv &explicit_content,
 // MacData.mac is a DigestInfo, not just any SEQUENCE: a container whose mac
 // field has another shape cannot be imported and must not reach a password
 // prompt.
-bool isDigestInfo(const QByteArray &bytes, const Tlv &member, int parent_end)
+bool isDigestInfo(const QByteArray &bytes, const Tlv &member, int parent_end,
+                  QString *digest_oid = nullptr)
 {
     const int digest_end = endOffset(member, bytes);
     if (member.tag != 0x30 || digest_end > parent_end) {
@@ -486,6 +593,9 @@ bool isDigestInfo(const QByteArray &bytes, const Tlv &member, int parent_end)
     if (!nextIn(bytes, &a, algo_end, &oid) || oid.tag != 0x06) {
         return false;
     }
+    if (digest_oid) {
+        *digest_oid = der::oidToString(oid.value, oid.length);
+    }
     if (a < algo_end) {
         Tlv parameters;
         if (!nextIn(bytes, &a, algo_end, &parameters) || a != algo_end) {
@@ -500,7 +610,8 @@ bool isDigestInfo(const QByteArray &bytes, const Tlv &member, int parent_end)
 // ContentInfo ::= SEQUENCE { contentType OID, content [0] EXPLICIT ANY }
 // MacData ::= SEQUENCE { mac DigestInfo, macSalt OCTET STRING,
 //                        iterations INTEGER DEFAULT 1 }
-bool walkOuter(const QByteArray &bytes, Tlv *auth_safe, quint64 *mac_iterations)
+bool walkOuter(const QByteArray &bytes, Tlv *auth_safe, quint64 *mac_iterations,
+               KdfTally *tally)
 {
     Tlv pfx;
     if (!der::read(bytes, 0, &pfx) || pfx.tag != 0x30) {
@@ -549,8 +660,15 @@ bool walkOuter(const QByteArray &bytes, Tlv *auth_safe, quint64 *mac_iterations)
             return false;
         }
         if (field == 0) {
-            if (!isDigestInfo(bytes, member, mac_end)) {
+            QString mac_oid;
+            if (!isDigestInfo(bytes, member, mac_end, &mac_oid)) {
                 return false;
+            }
+            // A MAC digest this build cannot compute makes every later password
+            // check meaningless; record it so the verdict is not "wrong
+            // password".
+            if (!isSupportedMacDigest(mac_oid)) {
+                markUnsupported(tally, mac_oid);
             }
         }
         else if (field == 1) {
@@ -581,7 +699,7 @@ bool walkOuter(const QByteArray &bytes, Tlv *auth_safe, quint64 *mac_iterations)
 // authSafe ContentInfo wraps AuthenticatedSafe ::= SEQUENCE OF ContentInfo.
 // Seq ::= SEQUENCE OF TLV, used for the outer AuthenticatedSafe list.
 bool walkAuthenticatedSafe(const QByteArray &bytes, const Tlv &auth_safe,
-                           quint64 *total)
+                           KdfTally *tally)
 {
     int p = valueOffset(auth_safe, bytes);
     const int end = p + auth_safe.length;
@@ -632,10 +750,10 @@ bool walkAuthenticatedSafe(const QByteArray &bytes, const Tlv &auth_safe,
         const QString type = der::oidToString(oid.value, oid.length);
         bool valid = true;
         if (type == QLatin1String("1.2.840.113549.1.7.6")) {
-            valid = scanEncryptedData(bytes, ci_content, total);
+            valid = scanEncryptedData(bytes, ci_content, tally);
         }
         else if (type == QLatin1String("1.2.840.113549.1.7.1")) {
-            valid = scanSafeContents(bytes, ci_content, total);
+            valid = scanSafeContents(bytes, ci_content, tally);
         }
         if (!valid) {
             return false;
@@ -667,57 +785,106 @@ PfxScan scanPfx(const QByteArray &bytes)
     }
     Tlv auth_safe;
     quint64 mac_iterations = 0;
-    if (!walkOuter(normalized, &auth_safe, &mac_iterations)) {
+    KdfTally tally;
+    if (!walkOuter(normalized, &auth_safe, &mac_iterations, &tally)) {
         scan.error = QStringLiteral("Corrupted PKCS#12");
         return scan;
     }
     // The outer SEQUENCE alone is not enough: a truncated or malformed
     // AuthenticatedSafe must be rejected before password verification, or the
     // viewer offers a password prompt for a file that can never be imported.
-    scan.ok = walkAuthenticatedSafe(normalized, auth_safe, &scan.iterationTotal);
+    scan.ok = walkAuthenticatedSafe(normalized, auth_safe, &tally);
     if (!scan.ok) {
         scan.error = QStringLiteral("Corrupted PKCS#12");
         return scan;
     }
-    addToKdfTotal(&scan.iterationTotal, mac_iterations);
-    scan.iterationsOverLimit = scan.iterationTotal > kMaxKdfIterations;
+    addToKdfTotal(&tally, mac_iterations);
+    scan.iterationTotal          = tally.iterations;
+    scan.iterationsOverLimit     = scan.iterationTotal > kMaxKdfIterations;
+    scan.unsupportedAlgorithm    = tally.unsupported;
+    scan.unsupportedAlgorithmOid = tally.unsupported_oid;
     return scan;
 }
 
-bool opensWithEmptyPassword(CRYPT_DATA_BLOB *blob,
-                            EmptyPasswordForm *opened_with)
+namespace {
+
+// Only these two codes mean "the password is wrong". Everything else (NTE_*,
+// CRYPT_E_*, provider failures) describes a container that could not be
+// evaluated at all. Measured on this platform: a wrong password is
+// ERROR_INVALID_PASSWORD (86) for legacy and PBES2 containers alike, while a
+// truncated container reports CRYPT_E_ASN1_EOD (0x80092002). NOTE: an
+// unsupported MAC algorithm also reports 86 with the *correct* password, which
+// is why scanPfx() classifies the algorithms separately instead of trusting the
+// error code alone.
+PfxPasswordVerdict verdictFromLastError()
 {
+    const DWORD err = GetLastError();
+    if (err == ERROR_INVALID_PASSWORD || err == ERROR_WRONG_PASSWORD) {
+        return PfxPasswordVerdict::BadPassword;
+    }
+    return PfxPasswordVerdict::Rejected;
+}
+
+}  // namespace
+
+PfxPasswordVerdict probeEmptyPassword(CRYPT_DATA_BLOB *blob,
+                                      EmptyPasswordForm *opened_with)
+{
+    if (!blob) {
+        return PfxPasswordVerdict::Rejected;
+    }
     // NULL and L"" are both legal and may behave differently; either opening
     // counts as "no password set".
+    SetLastError(ERROR_SUCCESS);
     if (PFXVerifyPassword(blob, nullptr, 0)) {
         if (opened_with) {
             *opened_with = EmptyPasswordForm::NullPointer;
         }
-        return true;
+        return PfxPasswordVerdict::Verified;
     }
+    const PfxPasswordVerdict null_verdict = verdictFromLastError();
+    SetLastError(ERROR_SUCCESS);
     if (PFXVerifyPassword(blob, L"", 0)) {
         if (opened_with) {
             *opened_with = EmptyPasswordForm::EmptyString;
         }
-        return true;
+        return PfxPasswordVerdict::Verified;
     }
-    return false;
+    const PfxPasswordVerdict empty_verdict = verdictFromLastError();
+    // One structural failure is enough: both probes read the same blob, so a
+    // container that cannot be evaluated must not be reported as "needs a
+    // password" and then as "wrong password" for every retry.
+    if (null_verdict == PfxPasswordVerdict::Rejected
+        || empty_verdict == PfxPasswordVerdict::Rejected) {
+        return PfxPasswordVerdict::Rejected;
+    }
+    return PfxPasswordVerdict::BadPassword;
 }
 
-bool verifyPfxPassword(CRYPT_DATA_BLOB *blob, const QString &password)
+bool opensWithEmptyPassword(CRYPT_DATA_BLOB *blob, EmptyPasswordForm *opened_with)
+{
+    return probeEmptyPassword(blob, opened_with) == PfxPasswordVerdict::Verified;
+}
+
+PfxPasswordVerdict checkPfxPassword(CRYPT_DATA_BLOB *blob,
+                                    const QString &password)
 {
     if (!blob || password.isEmpty()) {
-        return false;
+        return PfxPasswordVerdict::Rejected;
     }
     QVarLengthArray<wchar_t> private_copy(password.size() + 1);
     std::memcpy(private_copy.data(), password.utf16(),
                 static_cast<size_t>(password.size()) * sizeof(wchar_t));
     private_copy[password.size()] = L'\0';
+    SetLastError(ERROR_SUCCESS);
     const BOOL ok = PFXVerifyPassword(blob, private_copy.constData(), 0);
+    const PfxPasswordVerdict verdict
+        = ok ? PfxPasswordVerdict::Verified : verdictFromLastError();
     SecureZeroMemory(private_copy.data(),
                      static_cast<SIZE_T>(private_copy.size()) * sizeof(wchar_t));
-    return ok != FALSE;
+    return verdict;
 }
+
 
 HCERTSTORE importPfx(CRYPT_DATA_BLOB *blob, const QString &password,
                      EmptyPasswordForm empty_form)
@@ -734,7 +901,11 @@ HCERTSTORE importPfx(CRYPT_DATA_BLOB *blob, const QString &password,
     else if (empty_form == EmptyPasswordForm::EmptyString) {
         pass = L"";
     }
-    HCERTSTORE store = PFXImportCertStore(blob, pass, PKCS12_NO_PERSIST_KEY);
+    // PKCS12_IMPORT_SILENT: a container that names a third-party CSP/KSP must
+    // not raise a provider UI from inside the preview process. Without it the
+    // import can show a consent/PIN surface the plugin never intended to expose.
+    HCERTSTORE store = PFXImportCertStore(
+        blob, pass, PKCS12_NO_PERSIST_KEY | PKCS12_IMPORT_SILENT);
     if (!private_copy.isEmpty()) {
         SecureZeroMemory(private_copy.data(),
                          static_cast<SIZE_T>(private_copy.size())
@@ -811,6 +982,15 @@ void collectStoreKeys(CertBundle *bundle, HCERTSTORE store)
     if (!bundle || !store) {
         return;
     }
+    // Index the node encodings once. Matching every store key against every node
+    // compared ~1 KB buffers pairwise (~1M comparisons on a 1000-certificate
+    // container) inside the import worker; a hash of the same DER makes the
+    // lookup one pass plus one hash per key.
+    QHash<QByteArray, int> by_der;
+    by_der.reserve(bundle->nodes.size());
+    for (int i = 0; i < bundle->nodes.size(); ++i) {
+        by_der.insert(bundle->nodes.at(i).info.der, i);
+    }
     // Certificates and keys are bound inside the store, so no byte comparison is
     // possible or needed; the presence/availability of the handle is the answer.
     PCCERT_CONTEXT ctx = nullptr;
@@ -834,13 +1014,11 @@ void collectStoreKeys(CertBundle *bundle, HCERTSTORE store)
         // badge the node that owns it.
         const QByteArray der(reinterpret_cast<const char *>(ctx->pbCertEncoded),
                              static_cast<int>(ctx->cbCertEncoded));
-        for (int i = 0; i < bundle->nodes.size(); ++i) {
-            if (bundle->nodes.at(i).info.der == der) {
-                key.matchedCertIndex = i;
-                if (probe == KeyProbe::Available) {
-                    bundle->nodes[i].keyMatch = true;
-                }
-                break;
+        const int node_index = by_der.value(der, -1);
+        if (node_index >= 0) {
+            key.matchedCertIndex = node_index;
+            if (probe == KeyProbe::Available) {
+                bundle->nodes[node_index].keyMatch = true;
             }
         }
         bundle->keys.append(key);

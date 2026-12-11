@@ -35,6 +35,10 @@ struct LoadOutcome {
     bool corrupted     = false;
     bool error         = false;
     bool forwardToText = false;
+    // PKCS#12 whose algorithms this build cannot evaluate (unknown MAC digest,
+    // PBE or PRF). Carried to the password loop so a rejected password is never
+    // reported as "Incorrect password" for a container that could not be judged.
+    bool unsupported_algo = false;
 };
 
 class CertViewer : public ViewerBase {
@@ -79,6 +83,9 @@ private:
                          const QString &title = QString());
     void startPfxImport(QString password, bool initial_probe = false);
     void onImportFinished(const BundlePtr &bundle, ImportOutcome outcome);
+    // Closes the worker handle without waiting. Every posted result retires its
+    // own task; nothing on the GUI thread may join a KDF.
+    void retireTask();
     void showPasswordState();
     void showEmptyForUnsupported(const QString &title = QString());
     void showKeyOnlyState();
@@ -99,6 +106,9 @@ private:
     BundlePtr m_bundle;
     QByteArray m_pending_bytes;  // PKCS#12 payload kept for the password retry
     cert::TaskStatePtr m_task;
+    // True when the scanned container uses algorithms this build cannot open;
+    // the password prompt must not claim the password is wrong in that case.
+    bool m_pending_unsupported = false;
     bool m_dark = false;
     bool m_narrow = false;
     bool m_drill_active = false;

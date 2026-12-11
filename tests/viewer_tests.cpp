@@ -64,6 +64,19 @@ std::shared_ptr<cert::CertBundle> parsePemFile(const QString &name)
     return bundle;
 }
 
+// Re-armors one DER body so a test can vary the label without touching the
+// structure it is testing.
+QByteArray armorBlock(const QByteArray &label, const QByteArray &der)
+{
+    QByteArray out = "-----BEGIN " + label + "-----\n";
+    const QByteArray b64 = der.toBase64();
+    for (int i = 0; i < b64.size(); i += 64) {
+        out += b64.mid(i, 64) + "\n";
+    }
+    out += "-----END " + label + "-----\n";
+    return out;
+}
+
 }  // namespace
 
 class CertViewerTests : public QObject {
@@ -139,6 +152,12 @@ private slots:
     void aiaOnlyListsOcspAndIssuers();
     void usageExtensionsReportDecodeFailure();
     void validityStateClassifiesExpiredAndFuture();
+    void keyUnderForeignArmorIsNotForwarded();
+    void ecCompressedPublicPointMatchesCertificate();
+    void compressedPointSignMismatchIsRejected();
+    void issuerNameCaseDifferenceStillLinks();
+    void unsupportedMacIsNotAPasswordVerdict();
+    void unsupportedPrfWithoutKeyLengthIsRejected();
 };
 
 void CertViewerTests::derRoundTrip()
@@ -1719,6 +1738,227 @@ void CertViewerTests::validityStateClassifiesExpiredAndFuture()
     info.notAfter  = now.addDays(-10);
     QCOMPARE(cert::validityTone(info), 2);
     QVERIFY(cert::validitySuffix(info).contains(QStringLiteral("expired")));
+}
+
+// A private-key body under an armor label that never says "PRIVATE KEY" used to
+// be counted as an unknown block, which left a key-only file with no key and no
+// certificate: the viewer then forwarded it to the text viewer and painted the
+// key verbatim. The decoded structure has to decide, not the label.
+void CertViewerTests::keyUnderForeignArmorIsNotForwarded()
+{
+    cert::PemParseResult parsed = cert::splitPem(readFixture("key-only.pem"));
+    QCOMPARE(parsed.blocks.size(), 1);
+    const QByteArray pem = armorBlock("KEY", parsed.blocks.first().body);
+
+    auto bundle  = std::make_shared<cert::CertBundle>();
+    bundle->kind = cert::CertBundle::Kind::Pem;
+    QString error;
+    QVERIFY2(cert::parsePem(bundle.get(), pem, &error), qPrintable(error));
+    QVERIFY2(bundle->sensitiveUnsupported,
+             "an unrecognised label must not hide key material from the guard");
+    QCOMPARE(bundle->keys.size(), 1);
+    QVERIFY(bundle->keys.first().unsupported);
+    QVERIFY(bundle->keyOnly);
+    QCOMPARE(bundle->otherBlockCount, 0);
+}
+
+// openssl wrote the key with `-conv_form compressed`: the SEC1 [1] public point
+// carries X only, while the certificate carries the same point uncompressed.
+// Byte equality called that a Mismatch; X plus the encoded sign is a match.
+void CertViewerTests::ecCompressedPublicPointMatchesCertificate()
+{
+    auto bundle = parsePemFile("ec-compressed-key.pem");
+    QVERIFY(bundle);
+    QCOMPARE(bundle->nodes.size(), 1);
+    QCOMPARE(bundle->keys.size(), 1);
+    QVERIFY(bundle->keys.first().match == cert::KeyMatch::Verified);
+    QVERIFY(bundle->nodes.first().keyMatch);
+}
+
+// Same X, wrong sign: flipping the compressed prefix to 0x03 describes the
+// negated point, which is a different key and must stay a Mismatch.
+void CertViewerTests::compressedPointSignMismatchIsRejected()
+{
+    cert::PemParseResult parsed
+        = cert::splitPem(readFixture("ec-compressed-key.pem"));
+    QCOMPARE(parsed.blocks.size(), 2);
+
+    QByteArray key_der;
+    for (auto &block : parsed.blocks) {
+        if (block.type != QLatin1String("EC PRIVATE KEY")
+            && block.type != QLatin1String("PRIVATE KEY")) {
+            continue;
+        }
+        key_der = block.body;
+    }
+    QVERIFY(!key_der.isEmpty());
+
+    // SEC1: SEQUENCE { version, privateKey, [0] params, [1] publicKey }. The
+    // curve parameters are optional, so the publicKey wrapper is searched for
+    // rather than assumed to sit at a fixed index.
+    cert::der::Tlv seq;
+    QVERIFY(cert::der::read(key_der, 0, &seq) && seq.tag == 0x30);
+    int p = cert::der::valueOffset(seq, key_der);
+    cert::der::Tlv version;
+    cert::der::Tlv priv;
+    QVERIFY(cert::der::next(key_der, p, &version, &p));
+    QVERIFY(cert::der::next(key_der, p, &priv, &p));
+    const int end = p + seq.length;
+    cert::der::Tlv public_key;
+    bool found = false;
+    while (p < end) {
+        cert::der::Tlv member;
+        if (!cert::der::next(key_der, p, &member, &p)) {
+            break;
+        }
+        if (member.tag == 0xA1) {
+            public_key = member;
+            found      = true;
+            break;
+        }
+    }
+    QVERIFY2(found, "the fixture must carry a publicKey field");
+    int q = cert::der::valueOffset(public_key, key_der);
+    cert::der::Tlv bits;
+    QVERIFY(cert::der::next(key_der, q, &bits, nullptr));
+    QCOMPARE(bits.tag, quint8(0x03));
+    QVERIFY(bits.length >= 2);
+    // bits.value[0] is the unused-bits count, [1] is the point prefix (the DER
+    // buffer is the same object the TLV points into).
+    const int lead_offset = int(bits.value - reinterpret_cast<const quint8 *>(
+                                                key_der.constData()))
+                            + 1;
+    QVERIFY(lead_offset > 0 && lead_offset < key_der.size());
+    QCOMPARE(static_cast<quint8>(key_der.at(lead_offset)), quint8(0x02));
+    key_der[lead_offset] = char(0x03);
+
+    QByteArray pem = armorBlock("EC PRIVATE KEY", key_der);
+    // Reuse the certificate from the same fixture so only the point sign differs.
+    for (const auto &block : parsed.blocks) {
+        if (block.type == QLatin1String("CERTIFICATE")) {
+            pem = armorBlock("CERTIFICATE", block.body) + pem;
+        }
+    }
+
+    auto bundle  = std::make_shared<cert::CertBundle>();
+    bundle->kind = cert::CertBundle::Kind::Pem;
+    QString error;
+    QVERIFY2(cert::parsePem(bundle.get(), pem, &error), qPrintable(error));
+    cert::finalizeBundle(bundle.get());
+    QCOMPARE(bundle->keys.size(), 1);
+    QCOMPARE(bundle->keys.first().match, cert::KeyMatch::Mismatch);
+}
+
+// A CA that re-encodes its own DN (here: different casing) still signs a child
+// whose issuer string no longer matches the rendered subject, so the textual
+// lookup finds no candidate. The signature is the authority; the chain edge must
+// exist anyway.
+void CertViewerTests::issuerNameCaseDifferenceStillLinks()
+{
+    cert::PemParseResult parsed
+        = cert::splitPem(readFixture("chain3-intermediate.pem"));
+    QCOMPARE(parsed.blocks.size(), 1);
+    QByteArray parent_der = parsed.blocks.first().body;
+
+    // 1. Re-case the CA's own DN: same byte count, so no DER length has to be
+    // recomputed and the parent's public key stays intact.
+    const QByteArray marker("Seer Test Intermediate CA");
+    const int pos = parent_der.indexOf(marker);
+    QVERIFY(pos >= 0);
+    for (int i = 0; i < marker.size(); ++i) {
+        const char c = parent_der.at(pos + i);
+        if (c >= 'A' && c <= 'Z') {
+            parent_der[pos + i] = char(c - 'A' + 'a');
+        }
+    }
+
+    // 2. Rewrite the CA's subjectKeyIdentifier in place, so the leaf's AKI no
+    // longer resolves either: this is the case the issuer *name* has to carry. A
+    // bundle that still matches by AKI never needed the name lookup at all.
+    //    SubjectKeyIdentifier ::= KeyIdentifier ::= OCTET STRING (20 bytes)
+    const QByteArray ski_oid("\x06\x03\x55\x1D\x0E", 5);
+    const int oid_pos = parent_der.indexOf(ski_oid);
+    QVERIFY(oid_pos >= 0);
+    const int ski_len_pos = oid_pos + ski_oid.size();
+    QVERIFY(ski_len_pos + 4 <= parent_der.size());
+    QCOMPARE(static_cast<quint8>(parent_der.at(ski_len_pos)), quint8(0x04));
+    QCOMPARE(static_cast<quint8>(parent_der.at(ski_len_pos + 2)), quint8(0x04));
+    QCOMPARE(static_cast<quint8>(parent_der.at(ski_len_pos + 3)), quint8(0x14));
+    const int ski_pos = ski_len_pos + 4;
+    QVERIFY(ski_pos + 20 <= parent_der.size());
+    parent_der[ski_pos] = char(static_cast<quint8>(parent_der.at(ski_pos)) ^ 0xFF);
+
+    QByteArray bundle_bytes = readFixture("leaf.pem");
+    bundle_bytes += armorBlock("CERTIFICATE", parent_der);
+
+    auto bundle  = std::make_shared<cert::CertBundle>();
+    bundle->kind = cert::CertBundle::Kind::Pem;
+    QString error;
+    QVERIFY2(cert::parsePem(bundle.get(), bundle_bytes, &error),
+             qPrintable(error));
+    cert::finalizeBundle(bundle.get());
+    QCOMPARE(bundle->nodes.size(), 2);
+    // The rendered issuer and subject really differ, so the raw lookup is a miss.
+    QVERIFY(bundle->nodes.at(0).info.issuer
+            != bundle->nodes.at(1).info.subject);
+    QVERIFY2(!bundle->nodes.at(0).issuers.isEmpty(),
+             "a verified issuer must not be dropped because its text differs");
+    QCOMPARE(bundle->nodes.at(0).issuers.first(), 1);
+}
+
+// A container whose MAC digest this build cannot compute cannot be judged. The
+// platform reports it with the same error code as a wrong password, so the
+// verdict has to come from the scan; the supported control keeps the two
+// verdicts distinct.
+void CertViewerTests::unsupportedMacIsNotAPasswordVerdict()
+{
+    const QByteArray unsupported = readFixture("mac-sha3.pfx");
+    if (unsupported.isEmpty()) {
+        QSKIP("mac-sha3.pfx fixture not generated");
+    }
+    const cert::PfxScan scan = cert::scanPfx(unsupported);
+    QVERIFY2(scan.ok, "the container is structurally valid");
+    QVERIFY(scan.unsupportedAlgorithm);
+    QVERIFY(!scan.unsupportedAlgorithmOid.isEmpty());
+    QVERIFY(!scan.iterationsOverLimit);
+
+    cert::PfxBlob supported = cert::makePfxBlob(readFixture("pass123.pfx"));
+    const cert::PfxScan control = cert::scanPfx(readFixture("pass123.pfx"));
+    QVERIFY(control.ok);
+    QVERIFY(!control.unsupportedAlgorithm);
+    QVERIFY(cert::checkPfxPassword(&supported.blob, QStringLiteral("pass123"))
+            == cert::PfxPasswordVerdict::Verified);
+    QVERIFY(cert::checkPfxPassword(&supported.blob, QStringLiteral("wrong"))
+            == cert::PfxPasswordVerdict::BadPassword);
+}
+
+// PBKDF2-params ::= SEQUENCE { salt, iterationCount, keyLength INTEGER OPTIONAL,
+//                               prf AlgorithmIdentifier OPTIONAL }. OpenSSL omits
+// keyLength whenever the cipher fixes the key length (every AES-CBC container),
+// so the prf sits at position 2 — a scan that only looks at position 3 never
+// sees it and asks for a password on a container it can never open.
+void CertViewerTests::unsupportedPrfWithoutKeyLengthIsRejected()
+{
+    QByteArray bytes = readFixture("pass123.pfx");
+    if (bytes.isEmpty()) {
+        QSKIP("pass123.pfx fixture not generated");
+    }
+    // 1.2.840.113549.2.9 (hmacWithSHA256) -> 1.2.840.113549.2.12, an unassigned
+    // arc: same encoding length, so no DER length has to be recomputed.
+    const QByteArray prf_sha256("\x2A\x86\x48\x86\xF7\x0D\x02\x09", 8);
+    const QByteArray prf_unknown("\x2A\x86\x48\x86\xF7\x0D\x02\x0C", 8);
+    const int patched = bytes.count(prf_sha256);
+    QVERIFY(patched >= 1);
+    bytes.replace(prf_sha256, prf_unknown);
+
+    const cert::PfxScan scan = cert::scanPfx(bytes);
+    QVERIFY2(scan.ok, "the patched container is still structurally valid");
+    QVERIFY2(scan.unsupportedAlgorithm,
+             "an unsupported prf at position 2 must be classified");
+    QCOMPARE(scan.unsupportedAlgorithmOid,
+             QStringLiteral("1.2.840.113549.2.12"));
+    QVERIFY2(!scan.iterationsOverLimit,
+             "the rejection must come from the prf, not from the KDF cost");
 }
 
 QTEST_MAIN(CertViewerTests)

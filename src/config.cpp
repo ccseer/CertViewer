@@ -24,26 +24,9 @@ QString appDataDir()
     return QDir(base).filePath(QStringLiteral("CertViewer"));
 }
 
-bool isWritableFile(const QString &path)
-{
-    QFile file(path);
-    if (!QFile::exists(path)) {
-        // Creating the real ini only to delete it would race another instance
-        // that is starting at the same time; see acceptsNewFile().
-        return false;
-    }
-    // Append tests the write bit without truncating an existing ini.
-    if (!file.open(QIODevice::ReadWrite | QIODevice::Append)) {
-        return false;
-    }
-    file.close();
-    return true;
-}
-
-// An existing ini can be writable while the directory refuses new files, and
-// QSettings rewrites an ini through a temporary file in that directory. The
-// probe therefore uses a unique name of its own: it tests the permission the
-// real write needs without touching certviewer.ini.
+// QSettings rewrites an ini through a temporary file in its directory, so the
+// permission that matters is "can this directory accept a new file". The probe
+// therefore uses a unique name of its own and never touches certviewer.ini.
 bool acceptsNewFile(const QString &dir)
 {
     if (dir.isEmpty() || !QDir(dir).exists()) {
@@ -120,16 +103,11 @@ void Config::resolveSource()
     const QString dll_dir = seer::getDLLPath();
     const QString app_dir = appDataDir();
 
-    // The packaged location wins only when an ini can actually be created and
-    // rewritten there: a directory that denies new files cannot host the
-    // temporary QSettings renames into place.
-    if (!dll_dir.isEmpty() && acceptsNewFile(dll_dir)) {
-        const QString packaged = QDir(dll_dir).filePath(config::kIniName);
-        if (!QFile::exists(packaged) || isWritableFile(packaged)) {
-            m_source_path = packaged;
-            return;
-        }
-    }
+    // AppData is the only writable source. The DLL/install directory used to win
+    // whenever it happened to be writable, which put a portable install's
+    // settings in the program folder (and created a probe file there on first
+    // use) instead of the per-user data directory QStandardPaths reports for the
+    // host application.
     if (app_dir.isEmpty() || !QDir().mkpath(app_dir)
         || !acceptsNewFile(app_dir)) {
         // No approved location: keep the preference session-only instead of
@@ -143,8 +121,9 @@ void Config::resolveSource()
                                  : QDir(dll_dir).filePath(config::kIniName);
     if (!packaged.isEmpty() && dll_dir != app_dir && QFile::exists(packaged)
         && !QFile::exists(m_source_path)) {
-        // One-time seed, then AppData stays the only source. A seed that could
-        // not be written completely leaves no file, so the next launch retries.
+        // One-time seed from a packaged ini, then AppData stays the only source.
+        // A seed that could not be written completely leaves no file, so the next
+        // launch retries.
         writeSeedFile(packaged, m_source_path);
     }
 }
@@ -205,5 +184,11 @@ void Config::setFingerprintFormat(const QString &format)
         return;
     }
     m_fingerprint_format = format;
+    // Saved synchronously. A deferred save would need a plugin-owned context to
+    // be safe: this DLL can be unloaded (QPluginLoader::unload) before the next
+    // event-loop turn, and a pending callback into unmapped code is worse than
+    // the file replace it was meant to hide. It would also need a teardown flush,
+    // because a host that exits without another tick would silently drop the
+    // preference. The write is a few hundred bytes through QSettings + QSaveFile.
     save();
 }

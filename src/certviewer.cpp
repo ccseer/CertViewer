@@ -49,6 +49,20 @@ struct PasswordHolder {
     QString value;
 };
 
+// Same contract for the captured container bytes: a startTask() that fails
+// destroys the functor without ever running the worker body, so the scrub inside
+// the lambda would never happen. The holder makes the scrub a property of the
+// capture instead of a property of the code path.
+struct BytesHolder {
+    explicit BytesHolder(const QByteArray &bytes) : value(bytes) {}
+    ~BytesHolder()
+    {
+        value.fill('\0');
+        value.clear();
+    }
+    QByteArray value;
+};
+
 // Posts only plain result values. The receiver is read under the task lock;
 // a queued call whose viewer was destroyed is discarded by Qt before it runs.
 void postOutcome(const cert::TaskStatePtr &state,
@@ -114,8 +128,11 @@ CertViewer::~CertViewer()
     // object is still fully usable), then scrub the retained container bytes,
     // and only then drop the parsed bundle. No widget API is touched here, so
     // this is safe to run at any teardown order.
-    cert::cancelTask(m_task);
-    m_task.reset();
+    //
+    // cancelTask() does not wait: the worker holds its own module reference, and
+    // joining here would freeze the host's GUI thread while a container is still
+    // deriving its key.
+    retireTask();
     m_pending_bytes.fill('\0');
     m_pending_bytes.clear();
     m_bundle.reset();
@@ -138,14 +155,22 @@ QSize CertViewer::getContentSize() const
     }
     cert::ui::Metrics metrics;
     metrics.dpr = dpr;
-    // Apply the plugin minimum first: clamping to the host maximum afterwards
-    // keeps a smaller host limit authoritative.
+    // Apply the plugin minimum first, then the host's own floor and ceiling: a
+    // host policy may both raise the minimum above the plugin's and cap the
+    // maximum below it.
     QSize size = metrics.preferredSize().expandedTo(metrics.minSize());
     if (opt) {
+        const QSize min_size
+            = opt->property(QString::fromLatin1(ViewOptionsKeys::kKeySizeMin))
+                  .toSize();
+        if (min_size.isValid() && !min_size.isEmpty()) {
+            size = size.expandedTo(min_size);
+        }
         const QSize max_size
             = opt->property(QString::fromLatin1(ViewOptionsKeys::kKeySizeMax))
                   .toSize();
         if (max_size.isValid() && !max_size.isEmpty()) {
+            // A smaller host maximum stays authoritative, as documented above.
             size = size.boundedTo(max_size);
         }
     }
@@ -269,11 +294,14 @@ void CertViewer::buildUi(QBoxLayout *layout_content)
             [this](const QString &password) { startPfxImport(password); });
     connect(m_pass, &cert::ui::PassphraseBar::cancelled, this, [this]() {
         // Stop the import before leaving this viewer, so its result can never
-        // reach a viewer the host has already retired.
+        // reach a viewer the host has already retired. No wait: a 2,000,000
+        // iteration KDF may still be running and blocking here would freeze the
+        // host for the whole timeout.
         resetPasswordInput();
-        cert::cancelTask(m_task);
+        retireTask();
         m_pending_bytes.fill('\0');
         m_pending_bytes.clear();
+        m_pending_unsupported = false;
         if (m_bundle) {
             m_stack->setCurrentWidget(m_main_page);
         }
@@ -345,6 +373,7 @@ void CertViewer::startLoad()
         if (probe.kind == cert::CertBundle::Kind::Pkcs12) {
             const cert::PfxScan scan = cert::scanPfx(read.bytes);
             out.kind                 = cert::CertBundle::Kind::Pkcs12;
+            out.unsupported_algo     = scan.unsupportedAlgorithm;
             if (!scan.ok || scan.iterationsOverLimit) {
                 out.note      = scan.ok
                                     ? QStringLiteral("This container uses an "
@@ -455,6 +484,10 @@ void CertViewer::deliverImportOutcome(const BundlePtr &bundle,
 void CertViewer::onLoadFinished(LoadOutcome outcome)
 {
     cert::ScrubBytes scrub{outcome.raw};
+    // The worker posted its only result, so it is finished: close the kernel
+    // handle now instead of holding it until the next cancel or the destructor.
+    retireTask();
+    m_pending_unsupported = outcome.unsupported_algo;
     if (outcome.forwardToText) {
         emit sigCommand(VCT_LoadViewerWithNewType,
                         QString::fromLatin1(kViewerText));
@@ -483,6 +516,14 @@ void CertViewer::onLoadFinished(LoadOutcome outcome)
     announceLoaded();
 }
 
+void CertViewer::retireTask()
+{
+    // A detached worker keeps running with its own module reference; closing the
+    // handle is all this side has to do, and it must never wait for a KDF.
+    cert::cancelTask(m_task);
+    m_task.reset();
+}
+
 void CertViewer::showLoadFailure(cert::CertBundle::Kind kind,
                                  const QString &note, bool corrupted,
                                  const QString &title)
@@ -501,24 +542,32 @@ void CertViewer::startPfxImport(QString password, bool initial_probe)
         return;
     }
     // A previous worker must be retired before its result can land, otherwise a
-    // second attempt's bundle would be overwritten by the first one.
+    // second attempt's bundle would be overwritten by the first one. No wait:
+    // the old worker holds its own module reference and its post is already
+    // filtered by the cancelled flag.
     cert::cancelTask(m_task);
     m_pass->hide();
-    scheduleBusy(QStringLiteral("Opening container..."));
+    // Shown immediately, not through scheduleBusy(): the host has already
+    // promoted the viewer at VCV_Loaded, and the delayed placeholder would leave
+    // the status page blank for the first 120 ms of the import.
+    setBusy(QStringLiteral("Opening container..."));
 
-    QByteArray bytes        = m_pending_bytes;
-    auto state              = std::make_shared<cert::TaskState>();
-    state->receiver         = this;
-    m_task                  = state;
+    auto secure_bytes      = std::make_shared<BytesHolder>(m_pending_bytes);
+    auto state             = std::make_shared<cert::TaskState>();
+    state->receiver        = this;
+    m_task                 = state;
+    const bool unsupported = m_pending_unsupported;
 
     // The holder owns an unshared copy; scrubbing the caller's local before
     // posting the worker leaves no second QString buffer holding the secret.
     auto secure_password = std::make_shared<PasswordHolder>(password);
     password.fill(QChar('\0'));
     password.clear();
-    auto work = [state, bytes, secure_password, initial_probe]() mutable {
-        cert::ScrubBytes scrub_bytes{bytes};
-        cert::PfxBlob blob = cert::makePfxBlob(bytes);
+    auto work = [state, secure_bytes, secure_password, initial_probe,
+                 unsupported]() mutable {
+        // The captured buffer is owned (and scrubbed) by the holder; the blob
+        // takes its own copy so the Crypt32 calls never alias the capture.
+        cert::PfxBlob blob = cert::makePfxBlob(secure_bytes->value);
         cert::ScrubBytes scrub_blob{blob.holder};
         const bool no_pass = secure_password->value.isEmpty();
         BundlePtr result;
@@ -528,14 +577,24 @@ void CertViewer::startPfxImport(QString password, bool initial_probe)
         if (no_pass) {
             cert::EmptyPasswordForm empty_form
                 = cert::EmptyPasswordForm::NullPointer;
-            opens = cert::opensWithEmptyPassword(&blob.blob, &empty_form);
-            if (opens) {
+            const cert::PfxPasswordVerdict verdict
+                = cert::probeEmptyPassword(&blob.blob, &empty_form);
+            if (verdict == cert::PfxPasswordVerdict::Verified) {
                 // The password is already proven correct: an import failure
                 // here is a damaged or unsupported container, not a password
                 // that still has to be asked for.
+                opens   = true;
                 store   = cert::importPfx(&blob.blob, QString(), empty_form);
                 outcome = store ? ImportOutcome::Imported
                                 : ImportOutcome::Failed;
+            }
+            else if (verdict == cert::PfxPasswordVerdict::Rejected
+                     || unsupported) {
+                // Rejected: the container could not even be evaluated.
+                // Unsupported: its algorithms cannot be opened here, so a
+                // password prompt would invite the user to retype a password
+                // that is never the problem.
+                outcome = ImportOutcome::Failed;
             }
             else if (initial_probe) {
                 // Only the first automatic probe means "this file needs a
@@ -546,16 +605,26 @@ void CertViewer::startPfxImport(QString password, bool initial_probe)
                 outcome = ImportOutcome::BadPassword;
             }
         }
-        else if (cert::verifyPfxPassword(&blob.blob,
-                                         secure_password->value)) {
-            store   = cert::importPfx(&blob.blob, secure_password->value);
-            outcome = store ? ImportOutcome::Imported : ImportOutcome::Failed;
-        }
         else {
-            // Verification is separate from the import so a wrong password can
-            // never be confused with corruption, unsupported encryption or a
-            // provider failure.
-            outcome = ImportOutcome::BadPassword;
+            const cert::PfxPasswordVerdict verdict
+                = cert::checkPfxPassword(&blob.blob, secure_password->value);
+            if (verdict == cert::PfxPasswordVerdict::Verified) {
+                store   = cert::importPfx(&blob.blob, secure_password->value);
+                outcome = store ? ImportOutcome::Imported
+                                : ImportOutcome::Failed;
+            }
+            else if (verdict == cert::PfxPasswordVerdict::BadPassword
+                     && !unsupported) {
+                // Verification is separate from the import so a wrong password
+                // can never be confused with corruption or a provider failure.
+                outcome = ImportOutcome::BadPassword;
+            }
+            else {
+                // Either the check itself failed structurally, or the container
+                // names algorithms this build cannot open — in both cases the
+                // password was not proven wrong.
+                outcome = ImportOutcome::Failed;
+            }
         }
         if (store) {
             result = bundleFromStore(store, opens);
@@ -583,6 +652,9 @@ void CertViewer::startPfxImport(QString password, bool initial_probe)
 void CertViewer::onImportFinished(const BundlePtr &bundle,
                                   ImportOutcome outcome)
 {
+    // The import worker posted its only result; close its handle now rather than
+    // keeping a kernel handle open for the rest of the viewer's life.
+    retireTask();
     if (bundle) {
         m_pending_bytes.fill('\0');
         m_pending_bytes.clear();
@@ -605,10 +677,16 @@ void CertViewer::onImportFinished(const BundlePtr &bundle,
     m_pending_bytes.fill('\0');
     m_pending_bytes.clear();
     resetPasswordInput();
-    showLoadFailure(cert::CertBundle::Kind::Pkcs12,
-                    QStringLiteral("The container could not be imported. It may "
-                                   "use unsupported encryption or be damaged."),
-                    false, QStringLiteral("Container not opened"));
+    const QString detail
+        = m_pending_unsupported
+              ? QStringLiteral("This container uses a key-derivation or "
+                               "encryption algorithm that cannot be opened "
+                               "here.")
+              : QStringLiteral("The container could not be imported. It may "
+                               "use unsupported encryption or be damaged.");
+    showLoadFailure(cert::CertBundle::Kind::Pkcs12, detail, false,
+                    QStringLiteral("Container not opened"));
+    m_pending_unsupported = false;
 }
 
 void CertViewer::resetPasswordInput()
@@ -952,7 +1030,10 @@ void CertViewer::onCopyTriggered()
     if (!m_bundle || m_selected_node < 0) {
         return;
     }
-    const QString text = m_summary ? m_summary->copyText() : QString();
+    // The summary card stays bound to the leaf, so the leaf text may describe a
+    // different certificate than the one on screen: copy the selected node.
+    const QString text
+        = m_summary ? m_summary->copyText(m_selected_node) : QString();
     if (text.isEmpty()) {
         return;
     }

@@ -249,10 +249,13 @@ bool parsePem(CertBundle *bundle, const QByteArray &bytes, QString *error)
 {
     PemParseResult parsed = splitPem(bytes);
     // Scrub decoded sensitive blocks on every exit, including the block-cap
-    // return below. Splitter temporaries are scrubbed inside splitPem().
+    // return below. Splitter temporaries are scrubbed inside splitPem(). The
+    // armor label is only one of two ways a block can hold key material, so the
+    // decoded body is classified as well.
     auto scrub_blocks = makeScopeGuard([&parsed]() {
         for (auto &block : parsed.blocks) {
-            if (isSensitiveArmorType(block.type)) {
+            if (isSensitiveArmorType(block.type)
+                || isPrivateKeyStructure(block.body)) {
                 block.body.fill('\0');
                 block.body.clear();
             }
@@ -395,6 +398,24 @@ bool parsePem(CertBundle *bundle, const QByteArray &bytes, QString *error)
                 ++bundle->omittedKeys;
             }
         }
+        else if (isPrivateKeyStructure(block.body)) {
+            // The armor label is attacker-controlled: a PKCS#1/SEC1/PKCS#8 body
+            // published under a label that does not spell out "PRIVATE KEY"
+            // (-----BEGIN KEY-----, -----BEGIN RSA KEY-----) used to be counted
+            // as an unknown block, which let a key-only file fall through to the
+            // text viewer. The decoded structure decides, not the label.
+            bundle->sensitiveUnsupported = true;
+            if (bundle->keys.size() < kMaxPrivateKeyBlocks) {
+                PrivateKeyInfo key;
+                key.blockType   = type;
+                key.unsupported = true;
+                key.match       = KeyMatch::Unverified;
+                bundle->keys.append(key);
+            }
+            else {
+                ++bundle->omittedKeys;
+            }
+        }
         else {
             ++bundle->otherBlockCount;
         }
@@ -424,6 +445,36 @@ bool parsePem(CertBundle *bundle, const QByteArray &bytes, QString *error)
     return true;
 }
 
+namespace {
+
+// Issuer names are normally a byte copy of the parent's subject, so the raw
+// display string is the fast, exact key. A CA that re-encodes its own DN for a
+// re-issue only signs a child whose issuer name is *semantically* equal, and
+// the string then differs (case, spacing) while the signature still verifies.
+// Collapsing case and whitespace recovers that class; the signature check below
+// remains the only thing that decides a candidate, so a false hit costs one
+// verification, never a wrong chain edge.
+QString normalizedName(const QString &name)
+{
+    QString out;
+    out.reserve(name.size());
+    bool pending_space = false;
+    for (const QChar ch : name) {
+        if (ch.isSpace()) {
+            pending_space = true;
+            continue;
+        }
+        if (pending_space && !out.isEmpty()) {
+            out.append(QLatin1Char(' '));
+        }
+        pending_space = false;
+        out.append(ch.toCaseFolded());
+    }
+    return out;
+}
+
+}  // namespace
+
 void buildRelations(CertBundle *bundle)
 {
     if (!bundle) {
@@ -431,12 +482,20 @@ void buildRelations(CertBundle *bundle)
     }
     QHash<QByteArray, QVector<int>> by_ski;
     QHash<QString, QVector<int>> by_subject;
+    QHash<QString, QVector<int>> by_relaxed_subject;
 
     for (const auto &node : bundle->nodes) {
         if (!node.info.subjectKeyId.isEmpty()) {
             by_ski[node.info.subjectKeyId.toLatin1()].append(node.id);
         }
         by_subject[node.info.subject].append(node.id);
+        // Indexed unconditionally: the *other* side is what may be normalized in
+        // a different direction, so a parent whose own name is already lowercase
+        // must still be reachable through the relaxed key.
+        const QString relaxed = normalizedName(node.info.subject);
+        if (!relaxed.isEmpty()) {
+            by_relaxed_subject[relaxed].append(node.id);
+        }
     }
 
     for (auto &node : bundle->nodes) {
@@ -518,31 +577,47 @@ void buildRelations(CertBundle *bundle)
             // a sibling re-issue (or the node itself), never a parent.
             take(by_subject.value(node.info.issuer));
         }
+
         PCCERT_CONTEXT subject_ctx = contexts.get(node.id);
-        int node_checks = 0;
-        for (int index = 0; index < candidates.size(); ++index) {
-            if (node_checks >= kMaxChecksPerNode
-                || work >= kMaxWorkPerBundle) {
-                // Candidates past this point are never examined.
-                truncated = true;
-                break;
-            }
-            const int candidate = candidates.at(index);
-            const auto &parent = bundle->nodes.at(candidate);
-            // Without DER there is nothing to verify (synthetic graph inputs);
-            // real bundles always carry it.
-            if (node.info.der.isEmpty() || parent.info.der.isEmpty()) {
+        int node_checks            = 0;
+        // Verifies every candidate added since `start` and appends the ones that
+        // sign this node. Returns true as soon as one issuer is confirmed.
+        auto verifyCandidates = [&](int start) {
+            for (int index = start; index < candidates.size(); ++index) {
+                if (node_checks >= kMaxChecksPerNode
+                    || work >= kMaxWorkPerBundle) {
+                    // Candidates past this point are never examined.
+                    truncated = true;
+                    break;
+                }
+                const int candidate = candidates.at(index);
+                const auto &parent  = bundle->nodes.at(candidate);
+                // Without DER there is nothing to verify (synthetic graph
+                // inputs); real bundles always carry it.
+                if (node.info.der.isEmpty() || parent.info.der.isEmpty()) {
+                    node.issuers.append(candidate);
+                    bundle->nodes[candidate].children.append(node.id);
+                    continue;
+                }
+                ++node_checks;
+                ++work;
+                if (!verifyWithContexts(subject_ctx, contexts.get(candidate))) {
+                    continue;
+                }
                 node.issuers.append(candidate);
                 bundle->nodes[candidate].children.append(node.id);
-                continue;
             }
-            ++node_checks;
-            ++work;
-            if (!verifyWithContexts(subject_ctx, contexts.get(candidate))) {
-                continue;
+            return !node.issuers.isEmpty();
+        };
+        if (!verifyCandidates(0)) {
+            // No textual match: retry the name lookup with case and whitespace
+            // folded, which is what a CA that re-encoded its own DN produces.
+            const QString relaxed = normalizedName(node.info.issuer);
+            if (!relaxed.isEmpty()) {
+                const int first = candidates.size();
+                take(by_relaxed_subject.value(relaxed));
+                verifyCandidates(first);
             }
-            node.issuers.append(candidate);
-            bundle->nodes[candidate].children.append(node.id);
         }
         node.issuerSearchTruncated = truncated;
         if (truncated) {
@@ -897,9 +972,11 @@ int preferredLeafId(const CertBundle &bundle)
         if (!node.cycle) {
             score += 1;
         }
-        if (node.trust == ChainTrust::TrustedRoot) {
-            score += 4;
-        }
+        // No trust term here: trust is resolved *after* the leaf is chosen, so a
+        // score that depended on it could never see a verdict. Preferring a
+        // trusted leaf would mean resolving trust for every candidate first,
+        // which is the one chain build per certificate that finalizeBundle
+        // deliberately avoids.
         if (score > best_score) {
             best_score = score;
             best       = id;

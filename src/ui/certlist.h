@@ -20,6 +20,7 @@ class CertList : public QWidget {
     Q_OBJECT
 public:
     explicit CertList(QWidget *parent = nullptr);
+    ~CertList() override;
 
     void setMetrics(const Metrics &metrics);
     void setTheme(bool dark);
@@ -46,6 +47,9 @@ private:
     void showContextMenu(const QPoint &pos);
     QIcon statusIcon(int tone);
     QColor toneColor(int tone) const;
+    // The press flag must never outlive the press that set it; every reset path
+    // funnels through here.
+    void resetMouseDown();
 
     Metrics m_metrics;
     bool m_dark = false;
