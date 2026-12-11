@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "io.1218.seer.cert-viewer",
-  "name": "Certificate Viewer",
+  "name": "CertViewer",
   "description": "Inspect X.509 certificates, chains, SANs and PKCS#12 containers.",
   "version": "1.0.0",
   "appMinVersion": "4.5.10",
